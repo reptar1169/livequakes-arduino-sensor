@@ -1,0 +1,18 @@
+// config.h -- copy this file to config.h, fill in your real values, then
+// upload the sketch. config.h is gitignored on purpose: it holds your WiFi
+// password and station API key, and neither belongs in a public repo.
+#pragma once
+
+#define WIFI_SSID "your-wifi-name"
+#define WIFI_PASSWORD "your-wifi-password"
+
+// From the "Register station" flow on livequakes.com (Community Stations
+// section) -- shown once, save it then. Register a new station for this
+// device rather than reusing a test key.
+#define STATION_API_KEY "PASTE_YOUR_STATION_API_KEY_HERE"
+
+// Split into host/path/port because WiFiSSLClient/HttpClient connect by
+// host, not by a single URL string.
+#define INGEST_HOST "us-central1-livequakes.cloudfunctions.net"
+#define INGEST_PATH "/ingestEvent"
+#define INGEST_PORT 443
