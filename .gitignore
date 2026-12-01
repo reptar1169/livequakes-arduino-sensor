@@ -1,3 +1,4 @@
 config.h
 *.HEIC
 *.mov
+.DS_Store

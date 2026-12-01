@@ -23,7 +23,7 @@
 
 #include <Wire.h>
 #include <WiFiS3.h>
-#include <ArduinoHttpClient.h>
+#include <R4HttpClient.h>
 #include "lsm6dsox.h"
 #include "config.h"
 
@@ -33,13 +33,14 @@ static const float LTA_TAU_S = 30.0f;        // long-term average time constant 
 static const float BASELINE_TAU_S = 120.0f;  // very slow EMA tracking the resting ~1g offset
 static const unsigned long WARMUP_S = 90;    // ignore triggers for this long after boot, while STA/LTA settle
 
-// STA/LTA ratio that starts an event. Measured idle ratio on the reference
-// board (after the baseline-calibration and lta-guard fixes) settles around
-// 1.0-1.5 at rest; 3.0 caught real shakes fine but was also tripped by just
-// tapping the table, so 4.0 is the confirmed-good working value --
-// comfortable headroom above idle noise, still sensitive to a genuine small
-// tremor. Watch DEBUG_STATUS if you ever want to retune.
-static const float TRIGGER_RATIO = 4.0f;
+// STA/LTA ratio that starts an event. On the reference Pico board, idle
+// ratio settled around 1.0-1.5 at rest, and 4.0 was the confirmed-good
+// value there. This Arduino board measured quieter -- idle ratio mostly
+// 0.85-1.2, with rare brief spikes up to ~1.8 -- so 3.0 leaves solid
+// headroom (~65% margin above the observed noise ceiling) while being
+// meaningfully more sensitive to a genuine small/weak tremor than 4.0 was.
+// Watch DEBUG_STATUS if your own board's idle noise looks different.
+static const float TRIGGER_RATIO = 3.0f;
 // STA/LTA ratio that ends an event -- comfortably below TRIGGER_RATIO and
 // above the ~1.0-1.5 idle range, so a real event fully de-triggers once it
 // settles back to normal instead of flapping.
@@ -96,9 +97,21 @@ static const unsigned long SUSTAINED_MS = 200;  // raw dev must stay elevated fo
 static const int REPORT_RETRIES = 3;
 static const unsigned long REPORT_RETRY_DELAY_MS = 1500;
 
+// WiFi reconnection. This runs unattended for days/weeks at a time, so it
+// needs to get its own network connection back without anyone noticing it
+// dropped -- rather than only trying to reconnect reactively, right when an
+// event needs reporting (which risks losing that one report to however long
+// reconnecting takes). WIFI_RESET_AFTER_MS is a last-resort fallback: if
+// WiFi stays down this long despite repeated reconnect attempts, something
+// about the WiFi co-processor itself is likely wedged (a known quirk on some
+// boards), and a full reset recovers it rather than leaving the station
+// silently offline indefinitely.
+static const unsigned long WIFI_RECONNECT_INTERVAL_MS = 15000; // try again at most this often while down
+static const unsigned long WIFI_RESET_AFTER_MS = 15UL * 60 * 1000; // reset if still down after this long
+
 LSM6DSOX sensor;
-WiFiSSLClient wifiSslClient;
-HttpClient httpClient(wifiSslClient, INGEST_HOST, INGEST_PORT);
+WiFiSSLClient wifiSslClient;  // R4HttpClient's README: this must always be declared globally
+R4HttpClient http;
 
 float baseline = 1.0f;
 float sta = 0.0f;
@@ -114,6 +127,9 @@ unsigned long bootTime = 0;
 unsigned long lastT = 0;
 unsigned long lastDebugPrint = 0;
 
+unsigned long wifiDownSince = 0; // 0 means "currently connected" (or not yet tracked)
+unsigned long lastWifiAttempt = 0;
+
 static inline float emaAlpha(float dt, float tau) {
   return dt / (tau + dt);
 }
@@ -121,6 +137,10 @@ static inline float emaAlpha(float dt, float tau) {
 void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) return;
   Serial.println("Connecting to WiFi...");
+  // Clearing any half-open prior connection before re-trying has fixed
+  // reconnect-gets-stuck cases on other WiFiS3-based sketches -- cheap
+  // insurance, and a no-op if there was nothing to clear.
+  WiFi.disconnect();
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) {
     delay(1000);
@@ -128,9 +148,35 @@ void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("WiFi connected: ");
     Serial.println(WiFi.localIP());
+    wifiDownSince = 0;
   } else {
     Serial.println("WiFi did not connect -- check config.h. Will retry before the next report.");
   }
+}
+
+// Non-blocking -- call once per loop() iteration. Kicks off a reconnect at
+// most once every WIFI_RECONNECT_INTERVAL_MS while disconnected (so WiFi is
+// usually already back by the time a real trigger needs to report, instead
+// of making that moment wait out a fresh connect attempt), and resets the
+// board as a last resort if it's been down continuously for too long.
+void maintainWiFi() {
+  unsigned long now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiDownSince = 0;
+    return;
+  }
+  if (wifiDownSince == 0) wifiDownSince = now;
+  if (now - wifiDownSince > WIFI_RESET_AFTER_MS) {
+    Serial.println("WiFi has been down for too long -- resetting the board to recover.");
+    Serial.flush();
+    delay(100);
+    NVIC_SystemReset();
+  }
+  if (now - lastWifiAttempt < WIFI_RECONNECT_INTERVAL_MS) return;
+  lastWifiAttempt = now;
+  Serial.println("WiFi disconnected -- reconnecting in the background...");
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
 // Returns true and fills responseOut on success; false on a transport-level
@@ -140,26 +186,22 @@ bool postEvent(float amplitude, unsigned long durationMs, String &responseOut) {
   snprintf(body, sizeof(body), "{\"amplitude\":%.2f,\"durationMs\":%lu}",
            amplitude, durationMs);
 
-  httpClient.beginRequest();
-  httpClient.post(INGEST_PATH);
-  httpClient.sendHeader("Content-Type", "application/json");
-  httpClient.sendHeader("X-Api-Key", STATION_API_KEY);
-  httpClient.sendHeader("Content-Length", (int)strlen(body));
-  httpClient.beginBody();
-  httpClient.print(body);
-  httpClient.endRequest();
+  http.begin(wifiSslClient, INGEST_URL, INGEST_PORT);
+  http.setTimeout(5000);
+  http.addHeader("Content-Type: application/json");
+  http.addHeader(String("X-Api-Key: ") + STATION_API_KEY);
 
-  int statusCode = httpClient.responseStatusCode();
+  int statusCode = http.POST(body);
   if (statusCode <= 0) {
-    // ArduinoHttpClient returns a negative/zero status on a connection-level
-    // failure (timeout, reset, etc.) rather than throwing -- treat that as
-    // the retryable failure case, same role as the Python version's
+    // R4HttpClient returns a negative error code (connection refused, lost,
+    // etc.) on a transport-level failure rather than throwing -- treat that
+    // as the retryable failure case, same role as the Python version's
     // exception catch.
-    httpClient.stop();
+    http.close();
     return false;
   }
-  responseOut = String(statusCode) + " " + httpClient.responseBody();
-  httpClient.stop();
+  responseOut = String(statusCode) + " " + http.getBody();
+  http.close();
   return true;
 }
 
@@ -230,6 +272,8 @@ void setup() {
 }
 
 void loop() {
+  maintainWiFi();
+
   float x, y, z;
   sensor.acceleration(x, y, z);
   float mag = sqrt(x * x + y * y + z * z);

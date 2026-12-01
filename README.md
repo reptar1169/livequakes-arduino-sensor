@@ -64,10 +64,12 @@ either works, but using the dedicated pins keeps the analog header free.
 1. Install the **Arduino Uno R4 Boards** package via Arduino IDE 2's Boards
    Manager, if you haven't already, and select **Arduino UNO R4 WiFi** as
    the target board.
-2. Install the **ArduinoHttpClient** library via the Library Manager
-   (Sketch > Include Library > Manage Libraries). `WiFiS3` (for WiFi/TLS)
+2. Install the **R4HttpClient** library via the Library Manager
+   (Sketch > Include Library > Manage Libraries) -- it's purpose-built for
+   the Uno R4 WiFi's `WiFiSSLClient` stack. `WiFiS3` itself (for WiFi/TLS)
    ships with the Uno R4 board package, so it doesn't need a separate
-   install.
+   install. (R4HttpClient is GPL-3.0 licensed, unlike the rest of this
+   repo's MIT license -- worth knowing if you ever redistribute a build.)
 3. Copy `config.h.example` to `config.h` in this sketch folder and fill in
    your WiFi credentials.
 4. Go to the **Community Stations** section on
